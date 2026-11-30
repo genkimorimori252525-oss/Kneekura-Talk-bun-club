@@ -23,16 +23,21 @@ def open_preview(parent, config, get_line, directory, engine):
     results=queue.Queue()
     audio=None; duration=3_000_000; runs=[]; anchor=None; token=0; closed=False
     images={}; active_signature=None; last_render=None; photo=None
+    pending_signature=None; changed_at=0
+    if parent.grab_current()==parent: parent.grab_release()
     def sound(stop=False):
         try:
             import winsound
             winsound.PlaySound(None if stop else str(audio), 0 if stop else winsound.SND_FILENAME|winsound.SND_ASYNC)
         except (ImportError,RuntimeError): pass
     def request(line):
-        nonlocal token, active_signature, anchor, audio, duration, runs
+        nonlocal token, active_signature, anchor, audio, duration, runs, pending_signature, changed_at
         ch=deepcopy(config["characters"][line["character"]])
         signature=(line["character"],line["text"],line.get("audio",""),ch.get("speaker"),config.get("fps"),config.get("threshold"),config.get("mouth_interval"))
         if signature==active_signature: return
+        if signature!=pending_signature:
+            pending_signature=signature; changed_at=time.monotonic(); return
+        if time.monotonic()-changed_at<0.4: return
         active_signature=signature; token+=1; current=token
         anchor=None; sound(True); audio=None; duration=3_000_000; runs=[]
         slider.configure(to=3); pos.set(0); status.set("音声生成中（映像設定は即時反映）")
@@ -120,7 +125,13 @@ def open_preview(parent, config, get_line, directory, engine):
     def close():
         nonlocal closed
         closed=True; sound(True); win.destroy()
+        if parent.winfo_exists(): parent.grab_set()
         # Workers may still be generating; keep the temp directory until their
         # closures are released rather than deleting an in-use audio file.
+    def destroyed(event):
+        nonlocal closed
+        if event.widget==win:
+            closed=True; sound(True)
+    win.bind("<Destroy>",destroyed)
     win.protocol("WM_DELETE_WINDOW",close)
     tick()
