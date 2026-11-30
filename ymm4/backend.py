@@ -102,14 +102,17 @@ def write_bundle(config, plans, assets, directory, motion):
         if not bg.is_file(): raise FileNotFoundError(bg)
         kind="image" if bg.suffix.lower() in (".png",".jpg",".jpeg",".webp",".bmp") else "video"
         add(kind,0,0,frame(plans[-1]["start"]+plans[-1]["duration"]),source=str(bg))
-    # Keep scene IDs distinct and split large plans conservatively at line-independent item batches.
-    # A single batch is intentional: scene rollback covers the generated pack.
-    plan={"project":{"fps":fps,"width":width,"height":height},
-          "scenes":[{"id":"talkbun","items":items}]}
-    (assets/"ymm4_edit_plan.json").write_text(json.dumps(plan,ensure_ascii=False,indent=2),encoding="utf-8")
+    # Upstream EditPlan permits at most 1000 items. Keep absolute frame positions
+    # and use numbered batches when longer projects exceed that limit.
+    for index in range(0,len(items),950):
+        batch=index//950+1
+        plan={"project":{"fps":fps,"width":width,"height":height},
+              "scenes":[{"id":f"talkbun-{batch}","items":items[index:index+950]}]}
+        filename="ymm4_edit_plan.json" if len(items)<=950 else f"ymm4_edit_plan_{batch:03}.json"
+        (assets/filename).write_text(json.dumps(plan,ensure_ascii=False,indent=2),encoding="utf-8")
     (assets/"YMM4_IMPORT.txt").write_text(
         "ymm4_script.csv: YMM4標準の台本読み込み（キャラ登録済みの場合）。\n"
-        "ymm4_edit_plan.json: ymm4MCPのplan_edit/apply_edit用。空の新規プロジェクトで解像度・FPSを一致させて適用。\n"
+        "ymm4_edit_plan.json: ymm4MCPのplan_edit/apply_edit用。空の新規プロジェクトで解像度・FPSを一致させて適用。分割ファイルは番号順に同じプロジェクトへ適用。\n"
         "アニメーションは透過PNGの連続クリップ、字幕と音声は別アイテム。字幕スタイルはYMM4で調整。\n"
         "背景動画は元尺より長い場合に読み込みが失敗する可能性あり。\n"
         "ソースの画像・音声・フォルダを移動しないでください。\n",encoding="utf-8")
