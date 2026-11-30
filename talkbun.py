@@ -227,6 +227,12 @@ def generate(config, project_dir, only_plan=False):
                     for t,v in frames:
                         seg.add_keyframe(getattr(cc.KeyframeProperty, prop), t-a, v[prop])
         script.add_segment(seg, who)
+    # A character that exits stays hidden until its next speaking turn.
+    visible = {who: bool(c.get("show_idle", True)) for who in chars}
+    for who in chars:
+        first = next((p for p in plans if p["character"] == who), None)
+        if first and first["fade_in"]:
+            visible[who] = False
     for idx, p in enumerate(plans):
         who, start, dur = p["character"], p["start"], p["duration"]
         ch = chars[who]
@@ -242,11 +248,12 @@ def generate(config, project_dir, only_plan=False):
             image_segment(who,state,start,a,b,p)
         if c.get("show_idle", True):
             for other in chars:
-                if other != who:
+                if other != who and visible[other]:
                     image_segment(other,"closed",start,0,dur)
+        visible[who] = not bool(p["fade_out"])
         if idx < len(plans)-1 and gap:
             for other in chars:
-                if (other == who and not p["fade_out"]) or (other != who and c.get("show_idle",True)):
+                if visible[other] and (other == who or c.get("show_idle",True)):
                     image_segment(other,"closed",start+dur,0,gap)
     script.save()
     return assets
@@ -378,6 +385,24 @@ def gui():
     tree.bind("<Double-1>",lambda e:line_dialog(True))
     controls=ttk.Frame(root,padding=8); controls.pack(fill="x")
     ttk.Button(controls,text="セリフ追加",command=line_dialog).pack(side="left")
+    def bulk_dialog():
+        win=tk.Toplevel(root); win.title("台本一括入力"); win.transient(root); win.grab_set()
+        ttk.Label(win,text="1行につき キャラ名: セリフ（音声はVOICEVOXで生成）").pack(padx=8,pady=8)
+        editor=tk.Text(win,width=65,height=14); editor.pack(padx=8,pady=4)
+        def apply():
+            try:
+                lines=[]
+                for row in editor.get("1.0","end").splitlines():
+                    if not row.strip(): continue
+                    parts=re.split("[:：]",row,maxsplit=1)
+                    if len(parts)!=2 or parts[0].strip() not in config["characters"] or not parts[1].strip():
+                        raise ValueError("キャラ名またはセリフを確認: "+row)
+                    lines.append({"character":parts[0].strip(),"text":parts[1].strip(),"audio":"",
+                                  "in":"none","out":"none","in_seconds":.3,"out_seconds":.3})
+                config["lines"].extend(lines); refresh_lines(); win.destroy()
+            except Exception as e: messagebox.showerror("入力エラー",str(e),parent=win)
+        ttk.Button(win,text="一括追加",command=apply).pack(pady=8)
+    ttk.Button(controls,text="台本一括入力",command=bulk_dialog).pack(side="left")
     ttk.Button(controls,text="編集",command=lambda:line_dialog(True)).pack(side="left")
     def move(delta):
         sel=tree.selection()
