@@ -11,6 +11,9 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from common.expressions import expression_assets, validate_expressions, expression_editor
+from common.preview import open_preview
+
 US = 1_000_000
 EFFECTS = ("none", "fade", "left", "right", "up", "down", "zoom", "pop")
 DEFAULT = {
@@ -121,7 +124,12 @@ def srt_time(us):
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
 
-def generate(config, project_dir, only_plan=False):
+def generate(config, project_dir, only_plan=False, target="capcut"):
+    if target == "ymm4":
+        from ymm4.backend import write_bundle
+    if target == "ymm4_csv":
+        from ymm4.backend import write_script
+        return write_script(config, project_dir)
     c = config
     name = c["draft_name"].strip()
     if not name or name in (".", "..") or re.search(r'[<>:"/\\|?*]', name):
@@ -135,24 +143,14 @@ def generate(config, project_dir, only_plan=False):
     fps = int(c.get("fps", 30))
     def resolve(p):
         return (project_dir / p).resolve()
-    from PIL import Image
     for character in chars.values():
-        sizes = []
-        for state in ("closed", "open", "half"):
-            p = character.get(state)
-            if not p and state == "half":
-                continue
-            if not p:
-                raise ValueError("口閉じ・口開き画像が必要")
-            with Image.open(resolve(p)) as im:
-                sizes.append(im.size)
-        if len(set(sizes)) != 1:
-            raise ValueError("同一キャラの立ち絵は同じ画像サイズ・位置で用意してください")
+        validate_expressions(character, resolve)
         if float(character.get("scale", 1)) <= 0:
             raise ValueError("scale は正数")
     for line in c["lines"]:
         if line["character"] not in chars or not line["text"].strip():
             raise ValueError("キャラ名・セリフを確認してください")
+        expression_assets(chars[line["character"]], line.get("expression", "通常"))
         if any(line.get(k, "none") not in EFFECTS for k in ("in", "out")):
             raise ValueError("未知のアニメーション")
         if any(float(line.get(k, 0)) < 0 for k in ("in_seconds", "out_seconds")):
@@ -173,7 +171,7 @@ def generate(config, project_dir, only_plan=False):
         else:
             voicevox(line["text"], character.get("speaker", 3), output)
         duration, runs = mouth_runs(output, fps, float(c.get("mouth_interval", .08)),
-                                    float(c.get("threshold", .12)), bool(character.get("half")))
+                                    float(c.get("threshold", .12)), bool(expression_assets(character, line.get("expression","通常")).get("half")))
         if duration < US / fps:
             raise ValueError("音声が1フレーム未満です")
         # Reserve non-overlapping intro/outro time inside the line.
@@ -188,75 +186,11 @@ def generate(config, project_dir, only_plan=False):
     (assets / "timeline.json").write_text(json.dumps(plans, ensure_ascii=False, indent=2), encoding="utf-8")
     if only_plan:
         return assets
-    import pycapcut as cc
-    if not c["draft_folder"] or not resolve(c["draft_folder"]).is_dir():
-        raise ValueError(f"CapCutの草稿フォルダを指定してください。SRT・音声は {assets} に生成済み")
-    folder = cc.DraftFolder(str(resolve(c["draft_folder"])))
-    script = folder.create_draft(name, int(c["width"]), int(c["height"]),
-                                 fps=fps, allow_replace=False, maintrack_adsorb=False)
-    script.add_track(cc.TrackType.video, "Background", relative_index=0)
-    for idx, who in enumerate(chars):
-        script.add_track(cc.TrackType.video, who, relative_index=idx+1)
-    script.add_track(cc.TrackType.audio, "Voice")
-    script.add_track(cc.TrackType.text, "Subtitles")
-    if c.get("background"):
-        bg = cc.VideoMaterial(str(resolve(c["background"])))
-        script.add_segment(cc.VideoSegment(bg, cc.Timerange(0, min(cursor, bg.duration))), "Background")
-    def image_segment(who, state, start, a, b, plan=None):
-        if b <= a:
-            return
-        ch = chars[who]
-        initial = motion(ch, "none", "none", 0, 0, 0, b-a)
-        seg = cc.VideoSegment(str(resolve(ch[state])), cc.Timerange(start+a, b-a),
-               clip_settings=cc.ClipSettings(transform_x=initial["position_x"],
-                  transform_y=initial["position_y"], scale_x=initial["scale_x"], scale_y=initial["scale_y"]))
-        if plan and (plan["fade_in"] or plan["fade_out"]):
-            length = plan["duration"]
-            fi, fo = plan["fade_in"], plan["fade_out"]
-            times = {a,b}
-            # Include transition boundaries plus samples for nonlinear pop.
-            times.update(t for t in (fi, length-fo) if a<t<b)
-            if "pop" in (plan.get("in"), plan.get("out")):
-                step = max(1, US//fps)
-                times.update(t for t in range(a+step,b,step)
-                             if t<fi or t>length-fo)
-            frames = [(t, motion(ch, plan.get("in","none"), plan.get("out","none"),
-                                  fi,fo,t,length)) for t in sorted(times)]
-            for prop in initial:
-                if any(abs(v[prop]-initial[prop])>1e-8 for _,v in frames):
-                    for t,v in frames:
-                        seg.add_keyframe(getattr(cc.KeyframeProperty, prop), t-a, v[prop])
-        script.add_segment(seg, who)
-    # A character that exits stays hidden until its next speaking turn.
-    visible = {who: bool(c.get("show_idle", True)) for who in chars}
-    for who in chars:
-        first = next((p for p in plans if p["character"] == who), None)
-        if first and first["fade_in"]:
-            visible[who] = False
-    for idx, p in enumerate(plans):
-        who, start, dur = p["character"], p["start"], p["duration"]
-        ch = chars[who]
-        script.add_segment(cc.AudioSegment(p["audio"], cc.Timerange(start,dur)), "Voice")
-        color = ch.get("color", "#FFFFFF").lstrip("#")
-        rgb = tuple(int(color[k:k+2],16)/255 for k in (0,2,4))
-        text = cc.TextSegment(p["text"], cc.Timerange(start,dur),
-                    style=cc.TextStyle(size=float(c.get("subtitle_size",8)), color=rgb,
-                                       align=1, auto_wrapping=True, max_line_width=.9),
-                    clip_settings=cc.ClipSettings(transform_y=float(c.get("subtitle_y",-.78))))
-        script.add_segment(text, "Subtitles")
-        for a,b,state in p["runs"]:
-            image_segment(who,state,start,a,b,p)
-        if c.get("show_idle", True):
-            for other in chars:
-                if other != who and visible[other]:
-                    image_segment(other,"closed",start,0,dur)
-        visible[who] = not bool(p["fade_out"])
-        if idx < len(plans)-1 and gap:
-            for other in chars:
-                if visible[other] and (other == who or c.get("show_idle",True)):
-                    image_segment(other,"closed",start+dur,0,gap)
-    script.save()
-    return assets
+    if target == "ymm4":
+        return write_bundle(c, plans, assets, project_dir, motion)
+    from capcut.backend import export_draft
+    return export_draft(c, plans, assets, project_dir, motion, expression_assets)
+
 
 
 def gui():
@@ -315,6 +249,7 @@ def gui():
                 if not key or (key!=old and key in config["characters"]): raise ValueError("名前が空または重複")
                 for k in ("x","y","scale"): data[k]=float(data[k])
                 data["speaker"]=int(data["speaker"])
+                data["expressions"]=ch.get("expressions",{})
                 if not re.fullmatch(r"#[0-9A-Fa-f]{6}",data["color"]): raise ValueError("色は #RRGGBB")
                 if old and old!=key:
                     del config["characters"][old]
@@ -328,6 +263,10 @@ def gui():
         names.selection_clear(0,"end"); character_dialog()
     ttk.Button(chars_box,text="追加",command=add_char).pack(side="left")
     ttk.Button(chars_box,text="編集",command=character_dialog).pack(side="left")
+    def edit_expressions():
+        sel=names.curselection()
+        if sel: expression_editor(root,config["characters"][names.get(sel[0])]); refresh_lines()
+    ttk.Button(chars_box,text="表情差分",command=edit_expressions).pack(side="left")
     def remove_char():
         sel=names.curselection()
         if not sel: return
@@ -337,16 +276,16 @@ def gui():
         del config["characters"][who]; refresh_chars()
     ttk.Button(chars_box,text="削除",command=remove_char).pack(side="left")
     frame=ttk.LabelFrame(root,text="セリフ・演出（上から順番に配置）",padding=8); frame.pack(fill="both",expand=True,padx=10,pady=8)
-    columns=("character","text","audio","in","out")
+    columns=("character","text","audio","expression","in","out")
     tree=ttk.Treeview(frame,columns=columns,show="headings",selectmode="browse")
-    for key,label,width in zip(columns,("キャラ","字幕・セリフ","音声","登場","退場"),(100,420,170,100,100)):
+    for key,label,width in zip(columns,("キャラ","字幕・セリフ","音声","表情","登場","退場"),(90,350,130,90,100,100)):
         tree.heading(key,text=label); tree.column(key,width=width)
     bar=ttk.Scrollbar(frame,orient="vertical",command=tree.yview); tree.configure(yscrollcommand=bar.set)
     bar.pack(side="right",fill="y"); tree.pack(fill="both",expand=True)
     def refresh_lines():
         tree.delete(*tree.get_children())
         for i,l in enumerate(config["lines"]):
-            tree.insert("","end",iid=str(i),values=(l["character"],l["text"],Path(l["audio"]).name if l.get("audio") else "VOICEVOX",
+            tree.insert("","end",iid=str(i),values=(l["character"],l["text"],Path(l["audio"]).name if l.get("audio") else "VOICEVOX",l.get("expression","通常"),
                        f"{l.get('in','none')} {l.get('in_seconds',0)}s",f"{l.get('out','none')} {l.get('out_seconds',0)}s"))
     def line_dialog(edit=False):
         sel=tree.selection()
@@ -360,16 +299,28 @@ def gui():
             ("character","キャラ",next(iter(config["characters"])),list(config["characters"])),
             ("text","セリフ","",None),("audio","WAV/音声（空ならVOICEVOX）","",None),
             ("in","登場","none",EFFECTS),("in_seconds","登場秒数",.3,None),
-            ("out","退場","none",EFFECTS),("out_seconds","退場秒数",.3,None))):
+            ("out","退場","none",EFFECTS),("out_seconds","退場秒数",.3,None),
+            ("expression","表情","通常",["通常",*config["characters"][line.get("character",next(iter(config["characters"])))].get("expressions",{})]))):
             v=tk.StringVar(value=line.get(key,default)); vars[key]=v
             ttk.Label(win,text=label).grid(row=r,column=0,padx=5,pady=4)
             widget=ttk.Combobox(win,textvariable=v,values=options,state="readonly",width=45) if options else ttk.Entry(win,textvariable=v,width=48)
             widget.grid(row=r,column=1)
+            if key=="expression": expression_combo=widget
             if key=="audio":
                 def choose():
                     p=filedialog.askopenfilename()
                     if p: vars["audio"].set(p)
                 ttk.Button(win,text="参照",command=choose).grid(row=r,column=2)
+        def refresh_expression(*args):
+            options=["通常",*config["characters"].get(vars["character"].get(),{}).get("expressions",{})]
+            expression_combo.configure(values=options)
+            if vars["expression"].get() not in options: vars["expression"].set("通常")
+        vars["character"].trace_add("write",refresh_expression)
+        refresh_expression()
+        def preview_line():
+            import sys
+            open_preview(win,config,lambda:{k:v.get() for k,v in vars.items()},project.parent,sys.modules[__name__])
+        ttk.Button(win,text="リアルタイムプレビュー",command=preview_line).grid(row=8,column=0,pady=8)
         def apply():
             try:
                 data={k:v.get() for k,v in vars.items()}
@@ -454,17 +405,19 @@ def gui():
         for b in buttons: b.configure(state="normal")
         status.set("完了" if ok else "失敗")
         (messagebox.showinfo if ok else messagebox.showerror)("生成結果",str(value))
-    def run(plan):
+    def run(plan, target="capcut"):
         try: sync(); data=json.loads(json.dumps(config,ensure_ascii=False)); directory=project.parent
         except Exception as e: messagebox.showerror("入力エラー",str(e)); return
         for b in buttons: b.configure(state="disabled")
         status.set("生成中…")
         def worker():
-            try: results.put((True,generate(data,directory,plan)))
+            try: results.put((True,generate(data,directory,plan,target)))
             except Exception as e: results.put((False,e))
         threading.Thread(target=worker,daemon=True).start(); root.after(100,poll)
     buttons=[ttk.Button(bottom,text="素材・SRT生成",command=lambda:run(True)),
-             ttk.Button(bottom,text="CapCut草稿生成",command=lambda:run(False))]
+             ttk.Button(bottom,text="CapCut草稿生成",command=lambda:run(False)),
+             ttk.Button(bottom,text="YMM4台本",command=lambda:run(False,"ymm4_csv")),
+             ttk.Button(bottom,text="YMM4連携パック",command=lambda:run(False,"ymm4"))]
     for b in buttons: b.pack(side="right")
     load_fields(); root.mainloop()
 
@@ -484,7 +437,8 @@ def selftest():
         assert motion({},"fade","fade",200000,200000,400000,800000)["alpha"]==1
         assert motion({},"fade","fade",200000,200000,800000,800000)["alpha"]==0
         assert srt_time(3_661_123_000)=="01:01:01,123"
-    print("Self-test passed (mouth runs, motion, SRT).")
+    assert expression_assets({"closed":"a","open":"b","expressions":{"笑顔":{"closed":"c","open":"d"}}},"笑顔")["open"]=="d"
+    print("Self-test passed (mouth runs, motion, SRT, expressions).")
 
 
 if __name__ == "__main__":
@@ -492,7 +446,8 @@ if __name__ == "__main__":
     parser.add_argument("project",nargs="?",type=Path)
     parser.add_argument("--plan-only",action="store_true")
     parser.add_argument("--selftest",action="store_true")
+    parser.add_argument("--target",choices=("capcut","ymm4","ymm4_csv"),default="capcut")
     args=parser.parse_args()
     if args.selftest: selftest()
-    elif args.project: print(generate(json.loads(args.project.read_text(encoding="utf-8")),args.project.resolve().parent,args.plan_only))
+    elif args.project: print(generate(json.loads(args.project.read_text(encoding="utf-8")),args.project.resolve().parent,args.plan_only,args.target))
     else: gui()
